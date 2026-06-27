@@ -647,6 +647,295 @@ pub fn run_extract_files(argv: &[String]) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// export-texture: decode GGG `.dds` bundle textures and write them as PNG.
+// Used by downstream packages that need passive-tree node icons and
+// ascendancy background art as plain images.
+// ---------------------------------------------------------------------------
+
+struct TextureArgs {
+    bundles2: PathBuf,
+    out: PathBuf,
+    /// Explicit virtual `.dds` paths requested (e.g.
+    /// art/2dart/skillicons/passives/plusstrength.dds). Each MUST resolve to a
+    /// file or the command errors out.
+    paths: Vec<String>,
+    /// Virtual-path prefixes; every `.dds` index entry whose path starts with
+    /// one of these (case-insensitive) is converted. A prefix matching nothing
+    /// is only a warning, not an error.
+    prefixes: Vec<String>,
+}
+
+fn texture_usage() -> String {
+    format!(
+        "ggpk-explorer export-texture --out <DIR> [--bundles2 <DIR>] <PATH>... \\\n\
+         \x20   [--path <P>]... [--prefix <P>]...\n\
+         \n\
+         Decodes GGG `.dds` textures from the PoE2 Bundles2 install and writes\n\
+         each as a PNG to <out>/<virtual path with .dds replaced by .png>,\n\
+         preserving the subpath. Only the top (full-size) mip is written.\n\
+         \n\
+         --bundles2, -b   Path to the Bundles2/ directory (default: env POE2_BUNDLES2 or\n\
+         \x20                 {default})\n\
+         --out, -o        Output directory for PNG textures (or env POE2_OUT)\n\
+         --path <P>       A `.dds` virtual path to convert (repeatable). Bare\n\
+         \x20                 positional arguments are treated the same way.\n\
+         --prefix <P>     Convert every `.dds` index entry whose virtual path\n\
+         \x20                 starts with <P> (case-insensitive, repeatable).\n\
+         \n\
+         Example:\n\
+         \x20 ggpk-explorer export-texture --out ./png \\\n\
+         \x20     art/2dart/skillicons/passives/plusstrength.dds",
+        default = DEFAULT_BUNDLES2
+    )
+}
+
+fn parse_texture_args(argv: &[String]) -> Result<TextureArgs, String> {
+    let mut bundles2: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut paths: Vec<String> = Vec::new();
+    let mut prefixes: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        let take_val = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            argv.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {}", a))
+        };
+        match a {
+            "--bundles2" | "-b" => bundles2 = Some(PathBuf::from(take_val(&mut i)?)),
+            "--out" | "-o" => out = Some(PathBuf::from(take_val(&mut i)?)),
+            "--path" | "-p" => paths.push(take_val(&mut i)?),
+            "--prefix" => prefixes.push(take_val(&mut i)?),
+            "--help" | "-h" => return Err(texture_usage()),
+            other if other.starts_with('-') => {
+                return Err(format!("unknown argument: {}\n\n{}", other, texture_usage()))
+            }
+            // Bare positional: treat as a virtual path to convert.
+            other => paths.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let bundles2 = bundles2
+        .or_else(|| std::env::var_os("POE2_BUNDLES2").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_BUNDLES2));
+    let out = out
+        .or_else(|| std::env::var_os("POE2_OUT").map(PathBuf::from))
+        .ok_or_else(|| format!("--out is required\n\n{}", texture_usage()))?;
+
+    if paths.is_empty() && prefixes.is_empty() {
+        return Err(format!(
+            "at least one path or --prefix is required\n\n{}",
+            texture_usage()
+        ));
+    }
+
+    Ok(TextureArgs {
+        bundles2,
+        out,
+        paths,
+        prefixes,
+    })
+}
+
+/// Decodes the raw bytes of a GGG `.dds` file (as stored in the bundle, with the
+/// standard `DDS ` magic, including the DX10 extended-header / BC7 variant) into
+/// an 8-bit RGBA image of the top mip. Mirrors the GUI's decode path in
+/// `content_view.rs` / `export.rs`: `ddsfile` parses the header, `image_dds`
+/// decompresses the BCn block data. Returns the DXGI/fourCC format string seen
+/// (for logging) alongside the decoded image.
+fn decode_dds_to_rgba(
+    bytes: &[u8],
+) -> Result<(image::RgbaImage, String), String> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let dds = ddsfile::Dds::read(&mut cursor).map_err(|e| format!("DDS header parse failed: {}", e))?;
+
+    // Identify the on-disk format for the summary. PoE ships both classic
+    // FourCC (DXT1/DXT3/DXT5 = BC1/BC2/BC3) and the DX10 extended header that
+    // carries an explicit DXGI format (e.g. BC7_UNORM / BC7_UNORM_SRGB).
+    let fmt = if let Some(dxgi) = dds.get_dxgi_format() {
+        format!("DXGI:{:?}", dxgi)
+    } else if let Some(d3d) = dds.get_d3d_format() {
+        format!("D3D:{:?}", d3d)
+    } else {
+        "unknown".to_string()
+    };
+
+    let image = image_dds::image_from_dds(&dds, 0)
+        .map_err(|e| format!("decode (image_dds) failed for {}: {}", fmt, e))?;
+    Ok((image, fmt))
+}
+
+pub fn run_export_texture(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let args = parse_texture_args(argv)?;
+
+    if !args.bundles2.is_dir() {
+        return Err(format!(
+            "Bundles2 directory not found: {}",
+            args.bundles2.display()
+        )
+        .into());
+    }
+    eprintln!("Bundles2: {}", args.bundles2.display());
+
+    let loader = SteamBundleLoader::new(args.bundles2.clone());
+    let index = build_index(&loader)?;
+    eprintln!(
+        "Index: {} bundles, {} files",
+        index.bundles.len(),
+        index.files.len()
+    );
+
+    std::fs::create_dir_all(&args.out)?;
+    eprintln!("Output:   {}", args.out.display());
+
+    // Case-insensitive lookup of virtual path -> file hash (index paths carry
+    // arbitrary casing), matching extract-files behaviour.
+    let mut by_lower: std::collections::HashMap<String, u64> =
+        std::collections::HashMap::with_capacity(index.files.len());
+    for (hash, file) in index.files.iter() {
+        if !file.path.is_empty() {
+            by_lower.insert(file.path.to_ascii_lowercase(), *hash);
+        }
+    }
+
+    // Collect the set of file hashes to convert (ordered de-dup).
+    let mut to_convert: Vec<u64> = Vec::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut missing_explicit: Vec<String> = Vec::new();
+
+    for req in &args.paths {
+        let lower = req.replace('\\', "/").to_ascii_lowercase();
+        match by_lower.get(&lower) {
+            Some(hash) => {
+                if seen.insert(*hash) {
+                    to_convert.push(*hash);
+                }
+            }
+            None => missing_explicit.push(req.clone()),
+        }
+    }
+
+    let mut prefix_matched = 0usize;
+    for pre in &args.prefixes {
+        let lower_pre = pre.replace('\\', "/").to_ascii_lowercase();
+        let mut this_prefix = 0usize;
+        for (lower_path, hash) in by_lower.iter() {
+            // Only `.dds` entries are decodable textures; skip anything else
+            // that happens to live under the prefix.
+            if lower_path.starts_with(&lower_pre) && lower_path.ends_with(".dds") {
+                this_prefix += 1;
+                if seen.insert(*hash) {
+                    to_convert.push(*hash);
+                }
+            }
+        }
+        if this_prefix == 0 {
+            eprintln!("Warning: prefix matched no .dds files: {}", pre);
+        }
+        prefix_matched += this_prefix;
+    }
+
+    if !missing_explicit.is_empty() {
+        return Err(format!(
+            "requested path(s) not found in index: {}",
+            missing_explicit.join(", ")
+        )
+        .into());
+    }
+
+    if to_convert.is_empty() {
+        return Err("no .dds files matched the requested paths/prefixes".into());
+    }
+
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    // Distinct on-disk DDS formats encountered (for the summary line).
+    let mut formats: HashSet<String> = HashSet::new();
+
+    for hash in &to_convert {
+        let file = index
+            .files
+            .get(hash)
+            .ok_or_else(|| format!("internal: file hash {:#x} vanished from index", hash))?;
+
+        // Skip (with a warning) anything that isn't a .dds — e.g. an explicit
+        // path the caller mistyped to a non-texture file.
+        if !file.path.to_ascii_lowercase().ends_with(".dds") {
+            eprintln!("Warning: skipping non-.dds path: {}", file.path);
+            failed += 1;
+            continue;
+        }
+
+        let bytes = match read_file_bytes(file, &index, &loader) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("Warning: failed to read {}: {}", file.path, e);
+                failed += 1;
+                continue;
+            }
+        };
+
+        let (image, fmt) = match decode_dds_to_rgba(&bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("Warning: failed to decode {}: {}", file.path, e);
+                failed += 1;
+                continue;
+            }
+        };
+        formats.insert(fmt.clone());
+
+        // Destination mirrors the virtual subpath with .dds -> .png. The index
+        // stores forward slashes; PathBuf maps them to native separators.
+        let rel = file.path.replace('\\', "/");
+        let dest = args.out.join(PathBuf::from(&rel)).with_extension("png");
+        if let Some(parent) = dest.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("Warning: failed to create {}: {}", parent.display(), e);
+                failed += 1;
+                continue;
+            }
+        }
+        let dyn_img = image::DynamicImage::ImageRgba8(image);
+        if let Err(e) = dyn_img.save_with_format(&dest, image::ImageFormat::Png) {
+            eprintln!("Warning: failed to write PNG {}: {}", dest.display(), e);
+            failed += 1;
+            continue;
+        }
+        eprintln!(
+            "  {} -> {} ({}x{}, {})",
+            file.path,
+            dest.display(),
+            dyn_img.width(),
+            dyn_img.height(),
+            fmt
+        );
+        succeeded += 1;
+    }
+
+    let mut fmt_list: Vec<&str> = formats.iter().map(|s| s.as_str()).collect();
+    fmt_list.sort_unstable();
+    eprintln!(
+        "Done. Converted {} texture(s) to PNG, {} failed ({} matched via prefix). \
+         DDS formats seen: [{}]. Output under {}",
+        succeeded,
+        failed,
+        prefix_matched,
+        fmt_list.join(", "),
+        args.out.display()
+    );
+
+    if succeeded == 0 {
+        return Err("no textures were successfully converted".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,5 +1008,39 @@ mod tests {
     fn parse_extract_args_requires_a_target() {
         let argv = s(&["--out", "out"]);
         assert!(parse_extract_args(&argv).is_err());
+    }
+
+    #[test]
+    fn parse_texture_args_collects_positionals_paths_and_prefixes() {
+        let argv = s(&[
+            "--out",
+            "out",
+            "art/2dart/skillicons/passives/plusstrength.dds",
+            "--path",
+            "art/2dart/baseclassillustrations/InvokerAscendancy.dds",
+            "--prefix",
+            "art/2dart/skillicons/passives/",
+        ]);
+        let args = parse_texture_args(&argv).expect("parse");
+        assert_eq!(args.paths.len(), 2);
+        assert!(args
+            .paths
+            .contains(&"art/2dart/skillicons/passives/plusstrength.dds".to_string()));
+        assert_eq!(
+            args.prefixes,
+            vec!["art/2dart/skillicons/passives/".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_texture_args_requires_out() {
+        let argv = s(&["some/path.dds"]);
+        assert!(parse_texture_args(&argv).is_err());
+    }
+
+    #[test]
+    fn parse_texture_args_requires_a_target() {
+        let argv = s(&["--out", "out"]);
+        assert!(parse_texture_args(&argv).is_err());
     }
 }

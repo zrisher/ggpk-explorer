@@ -79,6 +79,17 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // Headless texture export (no GUI). Decodes GGG .dds bundle textures
+    // (incl. the DX10/BC7 variant) and writes them as PNG for downstream use
+    // (e.g. passive-tree node icons + ascendancy background art).
+    if args.len() > 1 && args[1] == "export-texture" {
+        if let Err(e) = headless::run_export_texture(&args[2..]) {
+            eprintln!("export-texture failed: {}", e);
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
 
     ui::run()
 }

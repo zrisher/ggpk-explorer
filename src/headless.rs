@@ -11,7 +11,13 @@
 //! - `--schema`    Path to `schema.min.json` (poe-tool-dev/dat-schema). If
 //!                 omitted, it is downloaded from the dat-schema latest release
 //!                 into `<out>/schema.min.json` and reused on later runs.
+//! - `--tables`    Comma-separated list of table names (case-insensitive) to
+//!                 export. When given, only those tables are written.
+//! - `--exclude`   Comma-separated list of table names (case-insensitive) to
+//!                 skip (e.g. the multi-GB `monstervarieties`). Applied after
+//!                 `--tables`, so a name in both is excluded.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -36,6 +42,28 @@ struct Args {
     out: PathBuf,
     schema: Option<PathBuf>,
     all_langs: bool,
+    /// Lowercased table names to include. Empty = include all.
+    tables: HashSet<String>,
+    /// Lowercased table names to exclude. Applied after `tables`.
+    exclude: HashSet<String>,
+}
+
+/// Splits a comma-separated `--tables`/`--exclude` value into a set of
+/// trimmed, lowercased table names (so matching is case-insensitive).
+fn parse_table_list(raw: &str, set: &mut HashSet<String>) {
+    for name in raw.split(',') {
+        let name = name.trim();
+        if !name.is_empty() {
+            set.insert(name.to_ascii_lowercase());
+        }
+    }
+}
+
+/// Renders a set of table names as a stable, comma-separated string for logging.
+fn sorted_join(set: &HashSet<String>) -> String {
+    let mut v: Vec<&str> = set.iter().map(|s| s.as_str()).collect();
+    v.sort_unstable();
+    v.join(", ")
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -43,6 +71,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut out: Option<PathBuf> = None;
     let mut schema: Option<PathBuf> = None;
     let mut all_langs = false;
+    let mut tables: HashSet<String> = HashSet::new();
+    let mut exclude: HashSet<String> = HashSet::new();
 
     let mut i = 0;
     while i < argv.len() {
@@ -58,6 +88,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--out" | "-o" => out = Some(PathBuf::from(take_val(&mut i)?)),
             "--schema" | "-s" => schema = Some(PathBuf::from(take_val(&mut i)?)),
             "--all-langs" => all_langs = true,
+            "--tables" | "-t" => parse_table_list(&take_val(&mut i)?, &mut tables),
+            "--exclude" | "-x" => parse_table_list(&take_val(&mut i)?, &mut exclude),
             "--help" | "-h" => return Err(usage()),
             other => return Err(format!("unknown argument: {}\n\n{}", other, usage())),
         }
@@ -77,6 +109,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         out,
         schema,
         all_langs,
+        tables,
+        exclude,
     })
 }
 
@@ -88,6 +122,10 @@ fn usage() -> String {
          \x20                 {default})\n\
          --out, -o        Output directory for JSON tables (or env POE2_OUT)\n\
          --schema, -s     Path to schema.min.json (downloaded if omitted)\n\
+         --tables, -t     Comma-separated table names to export (case-insensitive,\n\
+         \x20                 e.g. stats,mods,baseitemtypes). Default: all tables\n\
+         --exclude, -x    Comma-separated table names to skip (case-insensitive,\n\
+         \x20                 e.g. monstervarieties). Applied after --tables\n\
          --all-langs      Also export localized (translated) table copies\n\
          \x20                 (default: skip them — they balloon output to multiple GB)",
         default = DEFAULT_BUNDLES2
@@ -190,9 +228,18 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "chinese",
     ];
 
+    if !args.tables.is_empty() {
+        println!("Including only tables: {}", sorted_join(&args.tables));
+    }
+    if !args.exclude.is_empty() {
+        println!("Excluding tables: {}", sorted_join(&args.exclude));
+    }
+
     let mut hashes: Vec<u64> = Vec::new();
     let mut table_count = 0usize;
     let mut skipped_lang = 0usize;
+    let mut skipped_filter = 0usize;
+    let mut matched: HashSet<String> = HashSet::new();
     for (hash, file) in index.files.iter() {
         let p = file.path.to_ascii_lowercase();
         if !p.starts_with("data/") {
@@ -214,6 +261,24 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             skipped_lang += 1;
             continue;
         }
+        // Apply the --tables/--exclude name filters on the table stem
+        // (filename without directory or extension), e.g. "data/stats.datc64"
+        // -> "stats". Matching is case-insensitive (p is already lowercased).
+        let stem = Path::new(&p)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if !args.tables.is_empty() && !args.tables.contains(stem) {
+            skipped_filter += 1;
+            continue;
+        }
+        if args.exclude.contains(stem) {
+            skipped_filter += 1;
+            continue;
+        }
+        if !args.tables.is_empty() {
+            matched.insert(stem.to_string());
+        }
         hashes.push(*hash);
         table_count += 1;
     }
@@ -222,6 +287,30 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "Skipping {} localized table copies (use --all-langs to include them)",
             skipped_lang
         );
+    }
+    if skipped_filter > 0 {
+        println!(
+            "Skipping {} tables filtered out by --tables/--exclude",
+            skipped_filter
+        );
+    }
+    // Warn about names requested via --tables that matched no table in the index
+    // (likely a typo), so a silent empty/partial export is easier to debug.
+    if !args.tables.is_empty() {
+        let missing: Vec<&str> = args
+            .tables
+            .iter()
+            .filter(|t| !matched.contains(*t))
+            .map(|s| s.as_str())
+            .collect();
+        if !missing.is_empty() {
+            let mut missing = missing;
+            missing.sort_unstable();
+            eprintln!(
+                "Warning: requested tables not found in index: {}",
+                missing.join(", ")
+            );
+        }
     }
     if hashes.is_empty() {
         return Err("no .dat tables found under data/ in the index".into());
@@ -284,4 +373,47 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err("export produced no files".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_table_list_trims_lowercases_and_drops_empties() {
+        let mut set = HashSet::new();
+        parse_table_list("Stats, MODS ,, BaseItemTypes ,", &mut set);
+        assert_eq!(set.len(), 3);
+        assert!(set.contains("stats"));
+        assert!(set.contains("mods"));
+        assert!(set.contains("baseitemtypes"));
+    }
+
+    #[test]
+    fn parse_args_reads_tables_and_exclude_case_insensitively() {
+        let argv = s(&[
+            "--out",
+            "out",
+            "--tables",
+            "Stats,Mods",
+            "--exclude",
+            "MonsterVarieties",
+        ]);
+        let args = parse_args(&argv).expect("parse");
+        assert!(args.tables.contains("stats"));
+        assert!(args.tables.contains("mods"));
+        assert!(args.exclude.contains("monstervarieties"));
+    }
+
+    #[test]
+    fn parse_args_defaults_to_no_filter() {
+        let argv = s(&["--out", "out"]);
+        let args = parse_args(&argv).expect("parse");
+        assert!(args.tables.is_empty());
+        assert!(args.exclude.is_empty());
+    }
 }

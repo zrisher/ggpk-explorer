@@ -69,6 +69,16 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    // Headless raw-file extraction (no GUI). Pulls non-.dat bundle files
+    // (e.g. Metadata/StatDescriptions/stat_descriptions.txt) out verbatim.
+    if args.len() > 1 && args[1] == "extract-files" {
+        if let Err(e) = headless::run_extract_files(&args[2..]) {
+            eprintln!("extract-files failed: {}", e);
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
 
     ui::run()
 }

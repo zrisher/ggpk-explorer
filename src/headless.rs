@@ -375,6 +375,278 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// extract-files: pull raw (non-.dat) bundle files out of the install verbatim.
+// ---------------------------------------------------------------------------
+
+struct ExtractArgs {
+    bundles2: PathBuf,
+    out: PathBuf,
+    /// Explicit virtual paths requested (e.g. Metadata/StatDescriptions/stat_descriptions.txt).
+    /// Each MUST resolve to a file or the command errors out.
+    paths: Vec<String>,
+    /// Virtual-path prefixes; every index entry whose path starts with one of
+    /// these (case-insensitive) is extracted. A prefix matching nothing is only
+    /// a warning, not an error.
+    prefixes: Vec<String>,
+    /// When set, list (to stderr) every index path containing this substring
+    /// (case-insensitive) and exit without extracting. A discovery aid.
+    list: Option<String>,
+}
+
+fn extract_usage() -> String {
+    format!(
+        "ggpk-explorer extract-files --out <DIR> [--bundles2 <DIR>] <PATH>... \\\n\
+         \x20   [--path <P>]... [--prefix <P>]...\n\
+         \n\
+         Extracts raw files from the PoE2 Bundles2 install, writing the bytes\n\
+         verbatim (no transcoding) to <out>/<virtual path>.\n\
+         \n\
+         --bundles2, -b   Path to the Bundles2/ directory (default: env POE2_BUNDLES2 or\n\
+         \x20                 {default})\n\
+         --out, -o        Output directory for extracted files (or env POE2_OUT)\n\
+         --path <P>       A virtual path to extract (repeatable). Bare positional\n\
+         \x20                 arguments are treated the same way.\n\
+         --prefix <P>     Extract every index entry whose virtual path starts with\n\
+         \x20                 <P> (case-insensitive, repeatable).\n\
+         --list <SUB>     List every index path containing <SUB> (case-insensitive)\n\
+         \x20                 and exit without extracting. Discovery aid.\n\
+         \n\
+         Example:\n\
+         \x20 ggpk-explorer extract-files --out ./raw \\\n\
+         \x20     Metadata/StatDescriptions/stat_descriptions.txt",
+        default = DEFAULT_BUNDLES2
+    )
+}
+
+fn parse_extract_args(argv: &[String]) -> Result<ExtractArgs, String> {
+    let mut bundles2: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut paths: Vec<String> = Vec::new();
+    let mut prefixes: Vec<String> = Vec::new();
+    let mut list: Option<String> = None;
+
+    let mut i = 0;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        let take_val = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            argv.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {}", a))
+        };
+        match a {
+            "--bundles2" | "-b" => bundles2 = Some(PathBuf::from(take_val(&mut i)?)),
+            "--out" | "-o" => out = Some(PathBuf::from(take_val(&mut i)?)),
+            "--path" | "-p" => paths.push(take_val(&mut i)?),
+            "--prefix" => prefixes.push(take_val(&mut i)?),
+            "--list" => list = Some(take_val(&mut i)?),
+            "--help" | "-h" => return Err(extract_usage()),
+            other if other.starts_with('-') => {
+                return Err(format!("unknown argument: {}\n\n{}", other, extract_usage()))
+            }
+            // Bare positional: treat as a virtual path to extract.
+            other => paths.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let bundles2 = bundles2
+        .or_else(|| std::env::var_os("POE2_BUNDLES2").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_BUNDLES2));
+    // --list is a discovery mode that never writes; --out is then irrelevant.
+    let out = if list.is_some() {
+        out.unwrap_or_default()
+    } else {
+        out.or_else(|| std::env::var_os("POE2_OUT").map(PathBuf::from))
+            .ok_or_else(|| format!("--out is required\n\n{}", extract_usage()))?
+    };
+
+    if list.is_none() && paths.is_empty() && prefixes.is_empty() {
+        return Err(format!(
+            "at least one path or --prefix is required\n\n{}",
+            extract_usage()
+        ));
+    }
+
+    Ok(ExtractArgs {
+        bundles2,
+        out,
+        paths,
+        prefixes,
+        list,
+    })
+}
+
+/// Reads one file's raw bytes from its owning bundle in a Steam Bundles2 install
+/// and returns them decompressed. Mirrors the GUI's `extract_bundle_file_sync`
+/// but for the Steam (non-GGPK) source only.
+fn read_file_bytes(
+    file: &crate::bundles::index::FileInfo,
+    index: &BundleIndex,
+    loader: &SteamBundleLoader,
+) -> Result<Vec<u8>, String> {
+    let bundle_info = index
+        .bundles
+        .get(file.bundle_index as usize)
+        .ok_or_else(|| format!("bundle index {} out of range", file.bundle_index))?;
+    let raw = loader
+        .fetch_bundle(&bundle_info.name)
+        .map_err(|e| format!("failed to read bundle {}: {}", bundle_info.name, e))?;
+    let mut cursor = std::io::Cursor::new(raw);
+    let header = Bundle::read_header(&mut cursor)
+        .map_err(|e| format!("failed to read bundle header for {}: {}", bundle_info.name, e))?;
+    let data = header
+        .decompress(&mut cursor)
+        .map_err(|e| format!("failed to decompress bundle {}: {}", bundle_info.name, e))?;
+    let start = file.file_offset as usize;
+    let end = start + file.file_size as usize;
+    if end > data.len() {
+        return Err(format!(
+            "file slice {}..{} out of range (bundle {} has {} bytes)",
+            start,
+            end,
+            bundle_info.name,
+            data.len()
+        ));
+    }
+    Ok(data[start..end].to_vec())
+}
+
+pub fn run_extract_files(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let args = parse_extract_args(argv)?;
+
+    if !args.bundles2.is_dir() {
+        return Err(format!(
+            "Bundles2 directory not found: {}",
+            args.bundles2.display()
+        )
+        .into());
+    }
+    eprintln!("Bundles2: {}", args.bundles2.display());
+
+    let loader = SteamBundleLoader::new(args.bundles2.clone());
+    let index = build_index(&loader)?;
+    eprintln!(
+        "Index: {} bundles, {} files",
+        index.bundles.len(),
+        index.files.len()
+    );
+
+    // Discovery mode: print matching paths and exit, no extraction.
+    if let Some(sub) = &args.list {
+        let needle = sub.replace('\\', "/").to_ascii_lowercase();
+        let mut hits: Vec<&str> = index
+            .files
+            .values()
+            .map(|f| f.path.as_str())
+            .filter(|p| p.to_ascii_lowercase().contains(&needle))
+            .collect();
+        hits.sort_unstable();
+        for p in &hits {
+            eprintln!("{}", p);
+        }
+        eprintln!("{} path(s) contain {:?}", hits.len(), sub);
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(&args.out)?;
+    eprintln!("Output:   {}", args.out.display());
+
+    // Index paths may carry arbitrary casing; build a lowercase lookup so
+    // explicit-path and prefix matching are both case-insensitive.
+    // Maps lowercase virtual path -> file hash key.
+    let mut by_lower: std::collections::HashMap<String, u64> =
+        std::collections::HashMap::with_capacity(index.files.len());
+    for (hash, file) in index.files.iter() {
+        if !file.path.is_empty() {
+            by_lower.insert(file.path.to_ascii_lowercase(), *hash);
+        }
+    }
+
+    // Collect the set of file hashes to extract. Use an ordered de-dup so a
+    // file requested both explicitly and via a prefix is written once.
+    let mut to_extract: Vec<u64> = Vec::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut missing_explicit: Vec<String> = Vec::new();
+
+    for req in &args.paths {
+        // Normalize separators so callers can use either '/' or '\\'.
+        let lower = req.replace('\\', "/").to_ascii_lowercase();
+        match by_lower.get(&lower) {
+            Some(hash) => {
+                if seen.insert(*hash) {
+                    to_extract.push(*hash);
+                }
+            }
+            None => missing_explicit.push(req.clone()),
+        }
+    }
+
+    let mut prefix_matched = 0usize;
+    for pre in &args.prefixes {
+        let lower_pre = pre.replace('\\', "/").to_ascii_lowercase();
+        let mut this_prefix = 0usize;
+        for (lower_path, hash) in by_lower.iter() {
+            if lower_path.starts_with(&lower_pre) {
+                this_prefix += 1;
+                if seen.insert(*hash) {
+                    to_extract.push(*hash);
+                }
+            }
+        }
+        if this_prefix == 0 {
+            eprintln!("Warning: prefix matched no files: {}", pre);
+        }
+        prefix_matched += this_prefix;
+    }
+
+    if !missing_explicit.is_empty() {
+        return Err(format!(
+            "requested path(s) not found in index: {}",
+            missing_explicit.join(", ")
+        )
+        .into());
+    }
+
+    if to_extract.is_empty() {
+        return Err("no files matched the requested paths/prefixes".into());
+    }
+
+    let mut extracted = 0usize;
+    let mut total_bytes: u64 = 0;
+    for hash in &to_extract {
+        let file = index
+            .files
+            .get(hash)
+            .ok_or_else(|| format!("internal: file hash {:#x} vanished from index", hash))?;
+        let bytes = read_file_bytes(file, &index, &loader)?;
+
+        // Preserve the virtual subpath under <out>. The index stores forward
+        // slashes; map them to native separators for the local filesystem.
+        let rel = file.path.replace('\\', "/");
+        let dest = args.out.join(PathBuf::from(&rel));
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {}", parent.display(), e))?;
+        }
+        std::fs::write(&dest, &bytes)
+            .map_err(|e| format!("failed to write {}: {}", dest.display(), e))?;
+        eprintln!("  extracted {} ({} bytes)", file.path, bytes.len());
+        extracted += 1;
+        total_bytes += bytes.len() as u64;
+    }
+
+    eprintln!(
+        "Done. Extracted {} file(s), {} bytes total ({} via prefix). Output under {}",
+        extracted,
+        total_bytes,
+        prefix_matched,
+        args.out.display()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,5 +687,37 @@ mod tests {
         let args = parse_args(&argv).expect("parse");
         assert!(args.tables.is_empty());
         assert!(args.exclude.is_empty());
+    }
+
+    #[test]
+    fn parse_extract_args_collects_positionals_and_paths() {
+        let argv = s(&[
+            "--out",
+            "out",
+            "Metadata/StatDescriptions/stat_descriptions.txt",
+            "--path",
+            "Data/Foo.txt",
+            "--prefix",
+            "Metadata/StatDescriptions/",
+        ]);
+        let args = parse_extract_args(&argv).expect("parse");
+        assert_eq!(args.paths.len(), 2);
+        assert!(args
+            .paths
+            .contains(&"Metadata/StatDescriptions/stat_descriptions.txt".to_string()));
+        assert!(args.paths.contains(&"Data/Foo.txt".to_string()));
+        assert_eq!(args.prefixes, vec!["Metadata/StatDescriptions/".to_string()]);
+    }
+
+    #[test]
+    fn parse_extract_args_requires_out() {
+        let argv = s(&["some/path.txt"]);
+        assert!(parse_extract_args(&argv).is_err());
+    }
+
+    #[test]
+    fn parse_extract_args_requires_a_target() {
+        let argv = s(&["--out", "out"]);
+        assert!(parse_extract_args(&argv).is_err());
     }
 }

@@ -11,6 +11,7 @@ pub mod update;
 pub mod export;
 pub mod parsers;
 pub mod adapters;
+pub mod headless;
 
 fn main() -> eframe::Result<()> {
     std::panic::set_hook(Box::new(|info| {
@@ -55,6 +56,15 @@ fn main() -> eframe::Result<()> {
 
         if let Err(e) = cli::run_inspect() {
             eprintln!("Inspection failed: {}", e);
+        }
+        return Ok(());
+    }
+
+    // Headless batch DAT->JSON export (no GUI). Used by the data-extractor package.
+    if args.len() > 1 && args[1] == "export-dat" {
+        if let Err(e) = headless::run(&args[2..]) {
+            eprintln!("export-dat failed: {}", e);
+            std::process::exit(1);
         }
         return Ok(());
     }
